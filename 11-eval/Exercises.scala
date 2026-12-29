@@ -119,16 +119,71 @@ object ExceptionEvaluator:
 
   import M.*
 
-  def eval(term: Term): M[Int] = ???
+  def eval(term: Term): M[Int] = term match
+    // A constant can never fail, so just wrap the value
+    case Cons(a) => Return(a)
+    // No monad yet: after each recursive call we must check by hand
+    // whether it failed, and if so pass the same error on
+    case Div(t, u) => eval(t) match
+      case Raise(e) => Raise(e)
+      case Return(a) => eval(u) match
+        case Raise(e) => Raise(e)
+        case Return(b) =>
+          //both sides succeeds. This is the only place where a new error can appear
+          if b == 0 then 
+            Raise("divide by zero")
+          else 
+            Return (a / b)
+      
 
   // Exercise 2
-  given mIsMonad: Monad[M] = ???
+  // M is like Either[String, A]: Raise is Left and Return is Right.
+  // We only define unit and flatMap. The trait derives map from them. 
+  given mIsMonad: Monad[M] = new:
 
+    // The simplest successful computation
+    def unit[A](a: => A): M[A] = Return(a)
+
+    extension [A](ma: M[A])
+      // the error check from exercise 1, now written only once
+      override def flatMap[B](f: A => M[B]): M[B] = ma match
+        case Raise(e) => Raise(e)    //failed: skip f, keep the error
+        case Return(a) => f(a)       //succeeded: continue with a
+
+    
   // Exercise 3
-  def evalMonad(term: Term): M[Int] = ???
+  def evalMonad(term: Term): M[Int] = 
+    term match
+      case Cons(a) => mIsMonad.unit(a)
+      // a and b are plain Ints here. flatMap has already unpacked them, and it stops the computation if one of the
+      // sides failed
+      case Div(t, u) =>
+        evalMonad(t).flatMap {a => 
+          evalMonad(u).flatMap{b => 
+            if b == 0 then 
+              Raise("divide by zero")
+            else 
+              mIsMonad.unit(a / b)
+          }
+        }
+    
+
 
   // Exercise 4
-  def evalForYield(term: Term): M[Int] = ???
+  def evalForYield(term: Term): M[Int] = 
+    term match
+      case Cons(a) => mIsMonad.unit(a)
+      // The compiler translates each <- to flatMap (the last one to map).
+      // the zero check gets its own line, because "if" as a guard in the for would need withFilter, 
+      // which M does not have
+      case Div(t, u) => 
+        for 
+          a <- evalForYield(t)
+          b <- evalForYield(u)
+          r <- if b == 0 
+               then Raise("divide by zero")
+               else mIsMonad.unit(a / b)
+        yield r    
 
 end ExceptionEvaluator
 
@@ -148,18 +203,65 @@ object StateEvaluator:
 
 
   // Exercise 5
-  def eval (term: Term): M[Int] = ???
+  // the state is a counter of divisions. An M[Int] is a function that takes the current counter
+  // and returns a value and a new counter
+  def eval (term: Term): M[Int] = 
+    term match
+      // No division here, so the counter x is returned unchanged
+      case Cons(a) => M {x => (a, x)}
+      // Thread the counter by hand: x goes into t, y comes out of t and goes into u, z comes out of u.
+      // Add 1 for this division.
+      case Div(t, u) => M { x => 
+        val (a, y) = eval(t).step(x)
+        val (b, z) = eval(u).step(y)
+        (a / b, z + 1)
+      }
+    
 
   // Exercise 6
-  given mIsMonad: Monad[M] = ???
+  // The same idea as adpro.State
+  given mIsMonad: Monad[M] = new:
+
+    // Return a and leave the state alone
+    def unit[A](a: => A): M[A] = M{x => (a, x)}
+
+    extension [A](ma: M[A])
+      // run ma from state x, use its value a to choose the next computation, and run that one from the 
+      // new state y. We do not count here, as then we would count every flatMap and not only the 
+      // divisions (this would also break the monad laws)
+      override def flatMap[B](f: A => M[B]): M[B] = 
+        M { x => 
+          val (a, y) = ma.step(x)
+          f(a).step(y)
+          }
 
   // Exercise 7
   def tick: M[Unit] = M { (x: State) => ((), x+1) }
 
-  def evalMonad (term: Term): M[Int] = ???
+  // tick has no interesting value (Unit), it only adds 1 to the counter
+  def evalMonad (term: Term): M[Int] = 
+    term match
+      case Cons(a) => mIsMonad.unit(a)
+      // The states x, y, z from exercise 5 are gone: flatMap passes them
+      case Div(t, u) => 
+        evalMonad(t).flatMap { a => 
+          evalMonad(u).flatMap { b =>
+            tick.flatMap {_ => mIsMonad.unit(a / b)}
+          }
+        }
+    
 
   // Exercise 8
-  def evalForYield (term: Term): M[Int] = ???
+  def evalForYield (term: Term): M[Int] = 
+    term match
+      case Cons(a) => mIsMonad.unit(a)
+      case Div(t, u) => 
+        for 
+          a <- evalForYield(t)
+          b <- evalForYield(u)
+          _ <- tick              //only the effect matters, ignore the ()
+        yield a / b
+    
 
 end StateEvaluator
 
@@ -177,21 +279,83 @@ object OutputEvaluator:
     "eval(" + a.toString + ") <= " + v.toString + "\n"
 
   // Exercise 9
-  def eval (term: Term): M[Int] = ???
+  def eval (term: Term): M[Int] = 
+    term match
+      // Every term logs one line about about its own result
+      case Cons(a) => M(line(term)(a), a)
+      // Join the logs by hand, in evaluation order: first the log of t,
+      // then the log of u, and last the line for this division
+      case Div(t, u) => 
+        val M(x, a) = eval(t)
+        val M(y, b) = eval(u)
+        M(x + y + line(term)(a / b), a / b)
+    
 
   // Exercise 10
-  given mIsMonad: Monad[M] = ???
+  given mIsMonad: Monad[M] = new:
+
+    //No output. The empty string is needed for the identity laws as, "" + s == s and s + "" == s
+    def unit[A](a: => A): M[A] = M("", a)
+
+    extension [A](ma: M[A])
+      // Continue with the value a, and put the old output before the new. Associativity holds because string + is 
+      // associative 
+      override def flatMap[B](f: A => M[B]): M[B] =
+        val M(x, a) = ma
+        val M(y, b) = f(a)
+        M(x + y, b)
+        
 
   // Exercise 11
   def out (o: Output): M[Unit] = M (o, ())
 
-  def evalMonad (term: Term): M[Int] = ???
+  // out has no interesting value (Unit), it only writes the output
+  def evalMonad (term: Term): M[Int] = 
+    term match
+      // Constants are logged too, so unit alone is not enough here
+      case Cons(a) => out(line(term)(a)).flatMap {_ => mIsMonad.unit(a)}
+      //out comes last, so that the lines of t and u are printed first
+      case Div(t, u) => 
+        evalMonad(t).flatMap {a =>
+          evalMonad(u).flatMap {b => 
+            out(line(term)(a / b)).flatMap {_ => mIsMonad.unit(a / b)}
+          }
+        }
+    
 
   // Exercise 12
-  def evalForYield (term: Term): M[Int] = ???
+  def evalForYield (term: Term): M[Int] = 
+    term match
+      case Cons(a) => 
+        for _ <- out(line(term)(a))
+        yield a
+      case Div(t, u) =>
+        for
+          a <- evalForYield(t)
+          b <- evalForYield(u)
+          _ <- out(line(term)(a / b))
+        yield a / b
+    
 
   // Exercise 13
-  // your notes below
-
+  // The monadic evaluators above already have the shape from the paper: evaluate t, evaluate u, do the effect, 
+  // return a / b. Compare the Div case of evalForYield in the three objects. The lines for a and b are the same, and 
+  // only the line with the effect differs:
+  //
+  //   exceptions:  r <- if b == 0 then Raise(..) else unit(a / b)
+  //   state:       _ <- tick
+  //   output:      _ <- out(line(term)(a / b))
+  //
+  //  So yes, we get to the same point as Wadler. Changing the effect
+  //  means changing M, its unit and flatMap, and one line in the Div
+  //  case (output also changes Cons, since constants are logged).
+  //  In Exercises 1, 5 and 9 the effect was mixed into the recursion, so
+  //  each new effect meant rewriting the entire evaluator.
+  //
+  //  It was valuable, because it shows what a monad is good for: the
+  //  plumbing (checking errors, passing state, joining output) is
+  //  written once in flatMap, and the types still show which effect is
+  //  used. The price is that the reader has to know flatMap, and that
+  //  combining two effects would need a new monad.
 
 // vim:cc=72:tw=72
